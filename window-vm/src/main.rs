@@ -99,6 +99,8 @@ struct Cli {
     listen: Option<String>,
     #[arg(long, help = "--server max simultaneous solves (default env RC_CONCURRENCY/CF_CONCURRENCY or CPU count)")]
     concurrency: Option<usize>,
+    #[arg(long, help = "--server max queued solves waiting for a slot (default env RC_QUEUE/CF_QUEUE or 100)")]
+    queue: Option<usize>,
     /// §19 — the solve_service.py emit contract (its argv is exactly: --emit --url --sitekey
     /// --profile <path> --answers <path> --vm <vm.js> --bc <bc.txt> --json-only
     /// [--anchor-keys k18,k31]). Implemented here so solve_service needs no change.
@@ -203,7 +205,7 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(selftest());
     }
     if cli.server {
-        let config = server::config_from_cli(cli.listen.clone(), cli.concurrency, cli.profile.clone());
+        let config = server::config_from_cli(cli.listen.clone(), cli.concurrency, cli.queue, cli.profile.clone());
         std::process::exit(server::run(config));
     }
     if cli.emit {

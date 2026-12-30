@@ -4,7 +4,7 @@
 // the variant's official/reference verifier. Tokens are never written to the report.
 //
 // Usage:
-//   RC_SOLVER_URL=http://127.0.0.1:8080 node scripts/wreq-v3-integration.mjs \
+//   RC_SOLVER_URL=http://127.0.0.1:8080 bun scripts/wreq-v3-integration.mjs \
 //     --variants standard,enterprise --profiles mac,win,linux --runs 10 \
 //     --report integration-v3-report.json
 import { writeFile } from "node:fs/promises";
@@ -49,6 +49,8 @@ function args() {
     profiles: "mac,win,linux",
     runs: "10",
     "min-score": "0.8",
+    "enterprise-threshold": "0.7",
+    "enterprise-retries": "5",
     "gap-ms": "300",
     report: "",
   };
@@ -74,8 +76,13 @@ for (const variant of variants) {
 const profiles = opts.profiles.split(",").map((s) => s.trim()).filter(Boolean);
 const runs = Number(opts.runs);
 const minScore = Number(opts["min-score"]);
+const enterpriseThreshold = Number(opts["enterprise-threshold"]);
+const enterpriseRetries = Number(opts["enterprise-retries"]);
 const gapMs = Number(opts["gap-ms"]);
 if (!Number.isInteger(runs) || runs < 1) throw new Error("--runs must be a positive integer");
+if (!Number.isInteger(enterpriseRetries) || enterpriseRetries < 0) {
+  throw new Error("--enterprise-retries must be a non-negative integer");
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -189,13 +196,13 @@ async function redeem(profile, token, variantName) {
     const riskAnalysis = body.riskAnalysis ?? {};
     const score = typeof riskAnalysis.score === "number" ? riskAnalysis.score : null;
     // 2captcha's enterprise verifier returns success/valid even when the informational
-    // riskAnalysis.score is low; the score is reported separately (and is non-deterministic
-    // on this demo even for repeated real-Chrome executes).
+    // riskAnalysis.score is low; the run is only counted as passing when accepted and
+    // the risk score is strictly greater than --enterprise-threshold (default 0.7).
     const accepted =
       body.success === true &&
       tokenProperties.valid === true &&
       tokenProperties.hostname === variant.expectedHost;
-    const highScore = accepted && score !== null && score >= minScore;
+    const highScore = accepted && score !== null && score > enterpriseThreshold;
     return {
       accepted,
       score,
@@ -211,6 +218,9 @@ const report = {
   solver,
   version: "v3",
   minScore,
+  enterpriseThreshold,
+  enterpriseRetries,
+  enterpriseMaxAttempts: 1 + enterpriseRetries,
   startedAt: new Date().toISOString(),
   variants: {},
 };
@@ -226,50 +236,88 @@ for (const variantName of variants) {
     profiles: {},
   });
   for (const profile of profiles) {
-    const rows = (variantReport.profiles[profile] = { passed: 0, highScore: 0, runs: [] });
+    const rows = (variantReport.profiles[profile] = { passed: 0, accepted: 0, highScore: 0, runs: [] });
     for (let i = 1; i <= runs; i++) {
+      const maxAttempts = variantName === "enterprise" ? 1 + enterpriseRetries : 1;
       const row = {
         run: i,
         solve: false,
         redeem: false,
         highScore: false,
+        attempts: 0,
+        scores: [],
         tokenLen: 0,
         elapsedMs: 0,
         score: null,
         error: null,
       };
-      try {
-        const outcome = await solveV3(profile, variantName);
-        row.solve = true;
-        row.tokenLen = outcome.token.length;
-        row.elapsedMs = outcome.elapsed_ms ?? 0;
-        row.renderVersion = outcome.render_version ?? null;
-        const verified = await redeem(profile, outcome.token, variantName);
-        row.redeem = verified.accepted;
-        row.highScore = verified.highScore === true;
-        row.score = verified.score;
-        row.detail = verified.detail;
-        if (!verified.accepted) row.error = `verify rejected (${verified.detail})`;
-      } catch (error) {
-        row.error = String(error.message ?? error);
+      let lastError = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        row.attempts = attempt;
+        row.solve = false;
+        row.redeem = false;
+        row.highScore = false;
+        row.tokenLen = 0;
+        row.score = null;
+        try {
+          const outcome = await solveV3(profile, variantName);
+          row.solve = true;
+          row.tokenLen = outcome.token.length;
+          row.elapsedMs += outcome.elapsed_ms ?? 0;
+          row.renderVersion = outcome.render_version ?? null;
+          const verified = await redeem(profile, outcome.token, variantName);
+          row.redeem = verified.accepted;
+          row.highScore = verified.highScore === true;
+          row.score = verified.score;
+          row.detail = verified.detail;
+          row.scores.push(verified.score);
+          if (variantName !== "enterprise" || (verified.accepted && verified.highScore)) {
+            lastError = verified.accepted ? null : `verify rejected (${verified.detail})`;
+            break;
+          }
+          lastError = verified.accepted
+            ? `enterprise score ${verified.score} <= ${enterpriseThreshold}`
+            : `verify rejected (${verified.detail})`;
+        } catch (error) {
+          row.scores.push(null);
+          lastError = String(error.message ?? error);
+        }
+        if (attempt < maxAttempts) {
+          console.log(
+            `[${variantName} ${profile} ${i}/${runs}] retry ${attempt}/${enterpriseRetries}: ${lastError}`,
+          );
+          await sleep(Math.max(gapMs, 400));
+        }
       }
-      if (row.solve && row.redeem) rows.passed += 1;
-      else failed = true;
+      if (row.solve && row.redeem) rows.accepted += 1;
+      if (row.solve && row.redeem && row.highScore) rows.passed += 1;
+      else {
+        failed = true;
+        row.error = lastError ?? `score did not exceed ${enterpriseThreshold}`;
+      }
       if (row.highScore) rows.highScore += 1;
       rows.runs.push(row);
       console.log(
         `[${variantName} ${profile} ${i}/${runs}] solve=${row.solve ? "ok" : "fail"} verify=${row.redeem ? "ok" : "fail"}` +
-          ` score=${row.score ?? "n/a"} highScore=${row.highScore ? "yes" : "no"} tokenLen=${row.tokenLen}` +
+          ` score=${row.score ?? "n/a"} pass=${row.solve && row.redeem && row.highScore ? "yes" : "no"}` +
+          ` attempts=${row.attempts} scores=${JSON.stringify(row.scores)} tokenLen=${row.tokenLen}` +
           ` elapsed=${row.elapsedMs}ms${row.error ? ` error=${row.error}` : ""}`,
       );
       if (gapMs > 0 && !(variantName === variants.at(-1) && profile === profiles.at(-1) && i === runs)) {
         await sleep(gapMs);
       }
     }
-    console.log(
-      `[${variantName} ${profile}] ${rows.passed}/${runs} accepted via wreq-js;` +
-        ` score>=${minScore}: ${rows.highScore}/${runs}`,
-    );
+    if (variantName === "enterprise") {
+      console.log(
+        `[${variantName} ${profile}] ${rows.passed}/${runs} passed score>${enterpriseThreshold}` +
+          ` (max ${1 + enterpriseRetries} attempts); accepted tokens ${rows.accepted}/${runs}`,
+      );
+    } else {
+      console.log(
+        `[${variantName} ${profile}] ${rows.passed}/${runs} accepted via wreq-js;` +
+          ` score>=${minScore}: ${rows.highScore}/${runs}`,
+      );
+    }
   }
 }
 
@@ -277,14 +325,28 @@ report.finishedAt = new Date().toISOString();
 report.ok = !failed;
 if (opts.report) await writeFile(opts.report, JSON.stringify(report, null, 2) + "\n");
 const summary = {};
+const accepted = {};
 const highScore = {};
 for (const [variantName, variant] of Object.entries(report.variants)) {
   summary[variantName] = Object.fromEntries(
     Object.entries(variant.profiles).map(([p, r]) => [p, `${r.passed}/${runs}`]),
   );
+  accepted[variantName] = Object.fromEntries(
+    Object.entries(variant.profiles).map(([p, r]) => [p, `${r.accepted}/${runs}`]),
+  );
   highScore[variantName] = Object.fromEntries(
     Object.entries(variant.profiles).map(([p, r]) => [p, `${r.highScore}/${runs}`]),
   );
 }
-console.log(JSON.stringify({ ok: report.ok, version: report.version, summary, highScore }));
+console.log(
+  JSON.stringify({
+    ok: report.ok,
+    version: report.version,
+    enterpriseThreshold: report.enterpriseThreshold,
+    enterpriseMaxAttempts: report.enterpriseMaxAttempts,
+    summary,
+    accepted,
+    highScore,
+  }),
+);
 process.exit(report.ok ? 0 : 1);

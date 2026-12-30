@@ -3,7 +3,7 @@
 // fresh wreq-js session against the Google reCAPTCHA v2 demo form. Tokens are single-use.
 //
 // Usage:
-//   RC_SOLVER_URL=http://127.0.0.1:8080 node scripts/wreq-integration.mjs \
+//   RC_SOLVER_URL=http://127.0.0.1:8080 bun scripts/wreq-integration.mjs \
 //     --profiles mac,win,linux --runs 10 --model base.en
 import { writeFile } from "node:fs/promises";
 import http from "node:http";

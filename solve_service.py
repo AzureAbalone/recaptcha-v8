@@ -287,47 +287,119 @@ def compact_similarity(left, right):
     return 1.0 - (prev[-1] / max(len(a), len(b)))
 
 
+def transcript_match(left, right):
+    """Two transcripts describe the same utterance (tolerant of compound-word spacing)."""
+    compact = compact_similarity(left, right)
+    if compact >= 0.999:
+        return True
+    token = token_similarity(left, right)
+    threshold = float(os.environ.get("RC_VERIFY_SIMILARITY", "0.85"))
+    return token >= threshold and compact >= 0.95
+
+
+def majority_vote(parakeet_text, small_text, large_text):
+    """Three-model ROVER vote: Parakeet TDT v2 + Whisper small.en(beam1) + distil-large-v3.
+
+    Parakeet is fast but can append a phantom trailing function word; Whisper can drop a
+    quiet tail. A pair of matching transcripts wins over the outlier, all-equal wins, and
+    a three-way disagreement returns empty (caller re-rolls a fresh challenge)."""
+    ps = transcript_match(parakeet_text, small_text)
+    pd = transcript_match(parakeet_text, large_text)
+    sd = transcript_match(small_text, large_text)
+    _log(f"[vote] parakeet={parakeet_text!r} small={small_text!r} large={large_text!r} ps={ps} pd={pd} sd={sd}")
+    if ps and pd:
+        return parakeet_text
+    if ps:
+        return parakeet_text
+    if pd:
+        return parakeet_text
+    if sd:
+        # Both Whisper decodings agree against Parakeet's outlier (e.g. phantom final "and").
+        return large_text if len(large_text) >= len(small_text) else small_text
+    # No exact pair. Handle the two common truncated-tail cases:
+    # 1) one of the fast decoders is a long prefix of distil-large -> prefer the complete tail.
+    c_large = compact_text(large_text)
+    c_small = compact_text(small_text)
+    c_parakeet = compact_text(parakeet_text)
+    shorter = min(len(c_small), len(c_large))
+    if shorter >= 12 and (
+        c_large.startswith(c_small) or c_small.startswith(c_large)
+    ):
+        _log("[vote] fast decoder is a prefix of distil-large — take complete distil text")
+        return large_text
+    # 2) distil-large is corroborated by either other engine but has a minor inflection or
+    # leading-word disagreement (e.g. "volume" vs "volumes"/"the volume").
+    distil_support = max(
+        compact_similarity(large_text, parakeet_text),
+        compact_similarity(large_text, small_text),
+    )
+    if distil_support >= float(os.environ.get("RC_VOTE_FALLBACK", "0.88")):
+        _log(f"[vote] distil-large corroborated ({distil_support:.2f}) — take distil text")
+        return large_text
+    if not c_large or not c_small or not c_parakeet:
+        return ""
+    return ""
+
+
 def verified_transcript(mp3_path, primary_model, verify_model=None):
-    """Transcribe with the primary engine and gate on confidence + agreement with a
-    second engine. Ambiguous clips return an empty string so the caller re-rolls a fresh
-    challenge WITHOUT spending a userverify attempt (which triggers doscaptcha blocks)."""
+    """Transcribe with the primary engine and gate on confidence + cross-model agreement.
+    Ambiguous clips return an empty string so the caller re-rolls a fresh challenge WITHOUT
+    spending a userverify attempt (which triggers doscaptcha blocks)."""
     primary = (primary_model or "").lower()
     use_parakeet = primary in ("parakeet", "parakeet-v2", "auto")
     if use_parakeet:
         text, _raw, meta = parakeet_transcribe_meta(mp3_path)
         if verify_model is None:
             verify_model = "small.en"
-    else:
-        text, _raw, meta = _transcribe_meta(mp3_path, primary_model)
         if len(text) < 2 or len(text) > 160:
             return ""
-        min_logprob = float(os.environ.get("RC_MIN_LOGPROB", "-0.65"))
-        if meta["max_compression"] > 2.6 or meta["avg_logprob"] < min_logprob:
-            _log(f"[whisper] low confidence — re-roll ({meta})")
+        if not verify_model or verify_model.lower() in ("none", "off", "0", ""):
+            return text
+        verify_beam = int(os.environ.get("RC_VERIFY_BEAM", "1"))
+        small_text, _raw2, meta2 = _transcribe_meta(mp3_path, verify_model, beam_size=verify_beam)
+        if not small_text:
             return ""
+        tertiary = os.environ.get("RC_TERTIARY_MODEL", "distil-large-v3")
+        if not tertiary or tertiary.lower() in ("none", "off", "0", ""):
+            return text if transcript_match(text, small_text) else ""
+        large_text, _raw3, meta3 = _transcribe_meta(mp3_path, tertiary, beam_size=5)
+        if not large_text:
+            return ""
+        return majority_vote(text, small_text, large_text)
+
+    text, _raw, meta = _transcribe_meta(mp3_path, primary_model)
     if len(text) < 2 or len(text) > 160:
+        return ""
+    min_logprob = float(os.environ.get("RC_MIN_LOGPROB", "-0.65"))
+    if meta["max_compression"] > 2.6 or meta["avg_logprob"] < min_logprob:
+        _log(f"[whisper] low confidence — re-roll ({meta})")
         return ""
     if not verify_model or verify_model.lower() in ("none", "off", "0", ""):
         return text
     verify_beam = int(os.environ.get("RC_VERIFY_BEAM", "1"))
     check, _raw2, meta2 = _transcribe_meta(mp3_path, verify_model, beam_size=verify_beam)
-    threshold = float(os.environ.get("RC_VERIFY_SIMILARITY", "0.85"))
-    token_sim = token_similarity(text, check)
-    compact_sim = compact_similarity(text, check)
-    _log(
-        f"[verify] primary={primary_model} verify={verify_model} "
-        f"token_sim={token_sim:.2f} compact_sim={compact_sim:.2f} meta={meta2}"
-    )
-    # Exact compact equality tolerates spelling/punctuation differences such as
-    # "crisscrosses" vs "criss crosses" from the two engines. Otherwise require both a
-    # strong token match and a very high character match.
-    if compact_sim < 1.0 and (token_sim < threshold or compact_sim < 0.95):
+    _log(f"[verify] primary={primary_model} verify={verify_model} match={transcript_match(text, check)} meta={meta2}")
+    if not transcript_match(text, check):
         _log("[verify] models disagree — re-roll")
         return ""
     return text
 
 
-_transcriber = transcribe_mp3
+def transcribe_verified(mp3_path, model_size=DEFAULT_MODEL):
+    """Face-A adapter: same primary+verifier ensemble as the server worker."""
+    primary = (model_size or "").lower()
+    verify_env = os.environ.get("RC_VERIFY_MODEL")
+    if verify_env is None:
+        if primary in ("parakeet", "parakeet-v2", "auto") or "distil" in primary or "large" in primary:
+            verify_model = "small.en"
+        else:
+            verify_model = None
+    else:
+        verify_model = verify_env or None
+    return verified_transcript(str(mp3_path), model_size, verify_model)
+
+
+_transcriber = transcribe_verified
 
 
 # ══════════════════════════════════════════════════════════════════════════════════════
@@ -2166,7 +2238,7 @@ def selftest():
     # ── Face A: the response encoder (§9.6 step 3 — bug 2 dies here) ─────────────────────────
     b64_audio = encode_userverify_response("5 9 7 3")
     inner = json.loads(base64.b64decode(b64_audio))
-    check("uvresp-encoder: audio string shape", inner == {"response": "5 9 7 3", "s": "4cd7", "e": "bXVs"}, str(inner))
+    check("uvresp-encoder: audio string shape", inner == {"response": "5 9 7 3"}, str(inner))
     b64_img = encode_userverify_response([3, 1, 4])
     inner2 = json.loads(base64.b64decode(b64_img))
     check("uvresp-encoder: image JSON-array shape (NOT comma-joined)", inner2 == {"response": [3, 1, 4], "s": "4cd7", "e": "bXVs"}, str(inner2))

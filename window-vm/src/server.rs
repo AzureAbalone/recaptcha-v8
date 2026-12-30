@@ -8,9 +8,9 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -23,11 +23,13 @@ const MAX_HEADER: usize = 64 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROFILES: &[&str] = &["mac", "win", "linux"];
+const DEFAULT_QUEUE_LIMIT: usize = 100;
 
 #[derive(Clone)]
 pub struct ServerConfig {
     pub listen: String,
     pub concurrency: usize,
+    pub queue_limit: usize,
     pub default_profile: Option<String>,
 }
 
@@ -61,14 +63,290 @@ struct SolveRequest {
     solve_image: Option<bool>,
     #[serde(default)]
     window: Option<String>,
+    /// `POST /solve` with `"async": true` returns 202 + task id immediately (same as POST /solve/tasks).
+    #[serde(default, rename = "async")]
+    is_async: bool,
 }
 
-struct Busy(Arc<AtomicUsize>);
+// Mirrors cfsolve-v8's latest `CF_QUEUE` server semantics:
+// - a request that cannot get a concurrency permit waits in the bounded queue;
+// - when the queue is full the server replies 429 "solve queue limit reached";
+// - queue slots count waiting requests only, not active solves.
+#[derive(Default)]
+struct GateState {
+    active: usize,
+    waiters: VecDeque<mpsc::Sender<()>>,
+}
 
-impl Drop for Busy {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+struct SolveGate {
+    state: Mutex<GateState>,
+    limit: usize,
+    queue_limit: usize,
+}
+
+struct Permit {
+    gate: Arc<SolveGate>,
+}
+
+enum Reservation {
+    Active(Permit),
+    Queued { gate: Arc<SolveGate>, rx: mpsc::Receiver<()> },
+}
+
+impl Reservation {
+    fn wait(self) -> Result<Permit, &'static str> {
+        match self {
+            Reservation::Active(permit) => Ok(permit),
+            Reservation::Queued { gate, rx } => {
+                // The releasing permit increments `active` and hands the slot to this waiter.
+                rx.recv().map_err(|_| "solve semaphore closed")?;
+                Ok(Permit { gate })
+            }
+        }
     }
+}
+
+impl SolveGate {
+    fn new(limit: usize, queue_limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GateState::default()),
+            limit: limit.max(1),
+            queue_limit,
+        })
+    }
+
+    /// Non-blocking reservation: takes a permit now, takes a FIFO queue slot now, or
+    /// returns "solve queue limit reached" immediately (used for async task submission).
+    fn reserve(self: &Arc<Self>) -> Result<Reservation, &'static str> {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Fast path: a free permit and nobody waiting ahead of us.
+        if state.active < self.limit && state.waiters.is_empty() {
+            state.active += 1;
+            drop(state);
+            return Ok(Reservation::Active(Permit { gate: self.clone() }));
+        }
+        if state.waiters.len() >= self.queue_limit {
+            return Err("solve queue limit reached");
+        }
+        let (tx, rx) = mpsc::channel::<()>();
+        state.waiters.push_back(tx);
+        drop(state);
+        Ok(Reservation::Queued { gate: self.clone(), rx })
+    }
+
+    fn acquire(self: &Arc<Self>) -> Result<Permit, &'static str> {
+        self.reserve()?.wait()
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.active, state.waiters.len())
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active = state.active.saturating_sub(1);
+        // Strict FIFO handoff: wake the oldest waiter and transfer this permit to it.
+        while let Some(waiter) = state.waiters.pop_front() {
+            if waiter.send(()).is_ok() {
+                state.active += 1;
+                break;
+            }
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn new_task_id() -> String {
+    use rand::RngCore as _;
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+struct TaskRecord {
+    id: String,
+    version: String,
+    status: &'static str,
+    created_at_ms: u64,
+    started_at_ms: Option<u64>,
+    finished_at_ms: Option<u64>,
+    result: Option<Value>,
+}
+
+struct TaskStore {
+    tasks: Mutex<HashMap<String, TaskRecord>>,
+}
+
+impl TaskStore {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { tasks: Mutex::new(HashMap::new()) })
+    }
+
+    fn prune(map: &mut HashMap<String, TaskRecord>) {
+        if map.len() < 1024 {
+            return;
+        }
+        let cutoff = now_ms().saturating_sub(30 * 60 * 1000);
+        map.retain(|_, task| task.finished_at_ms.map_or(true, |t| t >= cutoff));
+        if map.len() >= 1024 {
+            let mut completed: Vec<(u64, String)> = map
+                .iter()
+                .filter_map(|(id, task)| task.finished_at_ms.map(|t| (t, id.clone())))
+                .collect();
+            completed.sort_unstable();
+            for (_, id) in completed.into_iter().take(map.len().saturating_sub(512)) {
+                map.remove(&id);
+            }
+        }
+    }
+
+    fn create(&self, version: &str) -> TaskRecord {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::prune(&mut tasks);
+        let id = loop {
+            let candidate = new_task_id();
+            if !tasks.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let record = TaskRecord {
+            id: id.clone(),
+            version: version.to_string(),
+            status: "queued",
+            created_at_ms: now_ms(),
+            started_at_ms: None,
+            finished_at_ms: None,
+            result: None,
+        };
+        tasks.insert(id, record.clone());
+        record
+    }
+
+    fn set_running(&self, id: &str) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(task) = tasks.get_mut(id) {
+            task.status = "running";
+            task.started_at_ms = Some(now_ms());
+        }
+    }
+
+    fn finish(&self, id: &str, status: &'static str, result: Value) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(task) = tasks.get_mut(id) {
+            task.status = status;
+            task.finished_at_ms = Some(now_ms());
+            task.result = Some(result);
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<Value> {
+        let tasks = self.tasks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.get(id).map(task_json)
+    }
+}
+
+impl Clone for TaskRecord {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            version: self.version.clone(),
+            status: self.status,
+            created_at_ms: self.created_at_ms,
+            started_at_ms: self.started_at_ms,
+            finished_at_ms: self.finished_at_ms,
+            result: self.result.clone(),
+        }
+    }
+}
+
+fn task_json(task: &TaskRecord) -> Value {
+    let done = matches!(task.status, "done" | "failed");
+    let mut value = json!({
+        "ok": task.status != "failed",
+        "id": task.id,
+        "task_id": task.id,
+        "version": task.version,
+        "status": task.status,
+        "done": done,
+        "created_at_ms": task.created_at_ms,
+        "started_at_ms": task.started_at_ms,
+        "finished_at_ms": task.finished_at_ms,
+        "poll": format!("/tasks/{}", task.id),
+    });
+    if let Some(result) = &task.result {
+        if let Some(token) = result.get("token").and_then(Value::as_str) {
+            value["token"] = json!(token);
+        }
+        if task.status == "failed" {
+            value["error"] = result.get("error").cloned().unwrap_or_else(|| json!("solve_failed"));
+        }
+        value["result"] = result.clone();
+    }
+    value
+}
+
+fn submit_task(
+    config: ServerConfig,
+    gate: Arc<SolveGate>,
+    tasks: Arc<TaskStore>,
+    request: SolveRequest,
+    version_hint: Option<&str>,
+) -> Result<Value, (u16, &'static str)> {
+    let reservation = gate.reserve().map_err(|error| (429u16, error))?;
+    let version = if version_hint == Some("v3") || wants_v3(&request) { "v3" } else { "v2" };
+    let record = tasks.create(version);
+    let id = record.id.clone();
+    let task_id = id.clone();
+    let task_store = tasks.clone();
+    let worker_store = tasks.clone();
+    let name = format!("rc-task-{}", &id[..8]);
+    let spawn = std::thread::Builder::new()
+        .name(name)
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let _permit = match reservation.wait() {
+                Ok(permit) => permit,
+                Err(error) => {
+                    worker_store.finish(&task_id, "failed", json!({"ok": false, "error": error}));
+                    return;
+                }
+            };
+            worker_store.set_running(&task_id);
+            let started = Instant::now();
+            let result = match handle_solve(&config, request) {
+                Ok(value) => {
+                    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    let status = if ok { "done" } else { "failed" };
+                    (status, value)
+                }
+                Err(error) => ("failed", error_json(error)),
+            };
+            eprintln!(
+                "[server] task done id={} version={} status={} ok={} elapsed_ms={}",
+                task_id,
+                version,
+                result.0,
+                result.1.get("ok").and_then(Value::as_bool).unwrap_or(false),
+                started.elapsed().as_millis()
+            );
+            worker_store.finish(&task_id, result.0, result.1);
+        });
+    if let Err(error) = spawn {
+        task_store.finish(&id, "failed", error_json(format!("spawn task: {error}")));
+        return Err((500u16, "failed to spawn solve task"));
+    }
+    let mut value = task_json(&record);
+    value["poll"] = json!(format!("/tasks/{id}"));
+    Ok(value)
 }
 
 fn env_nonempty(names: &[&str]) -> Option<String> {
@@ -87,11 +365,13 @@ pub fn run(config: ServerConfig) -> i32 {
             return 2;
         }
     };
-    let busy = Arc::new(AtomicUsize::new(0));
+    let gate = SolveGate::new(config.concurrency, config.queue_limit);
+    let tasks = TaskStore::new();
     eprintln!(
-        "[server] recaptcha-v8 listening on {} concurrency={} profiles={}",
+        "[server] recaptcha-v8 listening on {} concurrency={} queue={} profiles={}",
         config.listen,
-        config.concurrency,
+        config.concurrency.max(1),
+        config.queue_limit,
         PROFILES.join(",")
     );
     for incoming in listener.incoming() {
@@ -103,8 +383,9 @@ pub fn run(config: ServerConfig) -> i32 {
             }
         };
         let config = config.clone();
-        let busy = busy.clone();
-        std::thread::spawn(move || handle_connection(stream, config, busy));
+        let gate = gate.clone();
+        let tasks = tasks.clone();
+        std::thread::spawn(move || handle_connection(stream, config, gate, tasks));
     }
     0
 }
@@ -118,6 +399,7 @@ fn random_profile() -> String {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -285,7 +567,23 @@ fn handle_solve(config: &ServerConfig, request: SolveRequest) -> Result<Value, S
     Ok(solve_response(report, started.elapsed().as_millis() as u64))
 }
 
-fn handle_connection(mut stream: TcpStream, config: ServerConfig, busy: Arc<AtomicUsize>) {
+fn task_id_from_path(path: &str) -> Option<&str> {
+    for prefix in ["/tasks/", "/solve/tasks/", "/solve-v3/tasks/"] {
+        if let Some(id) = path.strip_prefix(prefix) {
+            if !id.is_empty() && !id.contains('/') {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    config: ServerConfig,
+    gate: Arc<SolveGate>,
+    tasks: Arc<TaskStore>,
+) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let request = match read_request(&mut stream) {
@@ -296,6 +594,7 @@ fn handle_connection(mut stream: TcpStream, config: ServerConfig, busy: Arc<Atom
         }
     };
     if request.method == "GET" && request.path == "/health" {
+        let (active, queued) = gate.stats();
         let _ = respond(
             &mut stream,
             200,
@@ -305,6 +604,10 @@ fn handle_connection(mut stream: TcpStream, config: ServerConfig, busy: Arc<Atom
                 "versions": ["v2", "v3"],
                 "profiles": PROFILES,
                 "concurrency": config.concurrency,
+                "queue_limit": config.queue_limit,
+                "active": active,
+                "queued": queued,
+                "task_api": true,
             }),
         );
         return;
@@ -313,28 +616,33 @@ fn handle_connection(mut stream: TcpStream, config: ServerConfig, busy: Arc<Atom
         let _ = respond(&mut stream, 200, &json!({"ok": true, "profiles": PROFILES}));
         return;
     }
-    if request.method != "POST" {
-        let _ = respond(&mut stream, 405, &error_json("use POST /solve or GET /health"));
-        return;
-    }
-    if request.path != "/solve" && request.path != "/solve-v3" {
+    if request.method == "GET" {
+        if let Some(id) = task_id_from_path(&request.path) {
+            match tasks.get(id) {
+                Some(task) => {
+                    let _ = respond(&mut stream, 200, &task);
+                }
+                None => {
+                    let _ = respond(&mut stream, 404, &error_json("task not found"));
+                }
+            }
+            return;
+        }
         let _ = respond(&mut stream, 404, &error_json("unknown endpoint"));
         return;
     }
-
-    // Acquire a concurrency slot without blocking the accept loop.
-    let mut current = busy.load(Ordering::SeqCst);
-    loop {
-        if current >= config.concurrency {
-            let _ = respond(&mut stream, 429, &error_json("solve concurrency limit reached"));
-            return;
-        }
-        match busy.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => break,
-            Err(actual) => current = actual,
-        }
+    if request.method != "POST" {
+        let _ = respond(&mut stream, 405, &error_json("use POST /solve, POST /solve/tasks or GET /health"));
+        return;
     }
-    let _slot = Busy(busy);
+    let is_task_path = matches!(
+        request.path.as_str(),
+        "/solve/tasks" | "/solve-v3/tasks" | "/tasks"
+    );
+    if !matches!(request.path.as_str(), "/solve" | "/solve-v3" | "/solve/tasks" | "/solve-v3/tasks" | "/tasks") {
+        let _ = respond(&mut stream, 404, &error_json("unknown endpoint"));
+        return;
+    }
 
     let mut parsed: SolveRequest = match serde_json::from_slice(&request.body) {
         Ok(parsed) => parsed,
@@ -343,8 +651,17 @@ fn handle_connection(mut stream: TcpStream, config: ServerConfig, busy: Arc<Atom
             return;
         }
     };
-    if request.path == "/solve-v3" {
+    let is_v3_path = request.path == "/solve-v3" || request.path == "/solve-v3/tasks";
+    if is_v3_path {
         parsed.version = Some("v3".into());
+    }
+    if parsed.url.trim().is_empty() {
+        let _ = respond(&mut stream, 400, &error_json("url is required"));
+        return;
+    }
+    if parsed.sitekey.trim().is_empty() {
+        let _ = respond(&mut stream, 400, &error_json("sitekey is required"));
+        return;
     }
     let profile = parsed
         .profile
@@ -353,10 +670,37 @@ fn handle_connection(mut stream: TcpStream, config: ServerConfig, busy: Arc<Atom
         .or_else(|| config.default_profile.clone())
         .unwrap_or_else(random_profile);
     parsed.profile = Some(profile.clone());
+    let async_task = is_task_path || parsed.is_async;
+    let url_excerpt: String = parsed.url.chars().take(120).collect();
+
+    if async_task {
+        let version = if is_v3_path || wants_v3(&parsed) { "v3" } else { "v2" };
+        eprintln!(
+            "[server] task queued profile={} version={} url={}",
+            profile, version, url_excerpt
+        );
+        match submit_task(config.clone(), gate.clone(), tasks.clone(), parsed, if version == "v3" { Some("v3") } else { None }) {
+            Ok(value) => {
+                let _ = respond(&mut stream, 202, &value);
+            }
+            Err((status, error)) => {
+                let _ = respond(&mut stream, status, &error_json(error));
+            }
+        }
+        return;
+    }
+
+    // Synchronous compatibility path: hold this request open until the solve finishes.
+    let _slot = match gate.acquire() {
+        Ok(permit) => permit,
+        Err(error) => {
+            let _ = respond(&mut stream, 429, &error_json(error));
+            return;
+        }
+    };
     eprintln!(
         "[server] solve start profile={} url={}",
-        profile,
-        parsed.url.chars().take(120).collect::<String>()
+        profile, url_excerpt
     );
     let result = handle_solve(&config, parsed);
     let (status, value) = match result {
@@ -379,6 +723,7 @@ fn handle_connection(mut stream: TcpStream, config: ServerConfig, busy: Arc<Atom
 pub fn config_from_cli(
     listen: Option<String>,
     concurrency: Option<usize>,
+    queue_limit: Option<usize>,
     default_profile: Option<String>,
 ) -> ServerConfig {
     let listen = listen
@@ -390,6 +735,9 @@ pub fn config_from_cli(
         .or_else(|| env_nonempty(&["RC_CONCURRENCY", "CF_CONCURRENCY"]).and_then(|v| v.parse::<usize>().ok()))
         .filter(|value| *value > 0)
         .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2));
+    let queue_limit = queue_limit
+        .or_else(|| env_nonempty(&["RC_QUEUE", "CF_QUEUE"]).and_then(|v| v.parse::<usize>().ok()))
+        .unwrap_or(DEFAULT_QUEUE_LIMIT);
     let default_profile = default_profile
         .filter(|value| !value.trim().is_empty())
         .or_else(|| env_nonempty(&["RC_PROFILE", "CF_MACHINE"]))
@@ -401,5 +749,78 @@ pub fn config_from_cli(
                 .map(str::to_string)
                 .unwrap_or(value)
         });
-    ServerConfig { listen, concurrency, default_profile }
+    ServerConfig { listen, concurrency, queue_limit, default_profile }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait_for(gate: &Arc<SolveGate>, active: usize, queued: usize) {
+        for _ in 0..500 {
+            if gate.stats() == (active, queued) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("gate state {:?} never reached ({active}, {queued})", gate.stats());
+    }
+
+    #[test]
+    fn busy_request_queues_then_queue_limit_returns_429_error() {
+        let gate = SolveGate::new(1, 1);
+        let first = gate.acquire().unwrap();
+        assert_eq!(gate.stats(), (1, 0));
+
+        let waiter_gate = gate.clone();
+        let waiter = std::thread::spawn(move || waiter_gate.acquire());
+        wait_for(&gate, 1, 1);
+        assert_eq!(gate.acquire().err(), Some("solve queue limit reached"));
+
+        drop(first);
+        let second = waiter.join().unwrap().unwrap();
+        assert_eq!(gate.stats(), (1, 0));
+        drop(second);
+        assert_eq!(gate.stats(), (0, 0));
+    }
+
+    #[test]
+    fn queue_wakes_waiters_in_fifo_order() {
+        let gate = SolveGate::new(1, 2);
+        let first = gate.acquire().unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        let g1 = gate.clone();
+        let o1 = order.clone();
+        let h1 = std::thread::spawn(move || {
+            let _permit = g1.acquire().unwrap();
+            o1.lock().unwrap().push(1u8);
+        });
+        wait_for(&gate, 1, 1);
+
+        let g2 = gate.clone();
+        let o2 = order.clone();
+        let h2 = std::thread::spawn(move || {
+            let _permit = g2.acquire().unwrap();
+            o2.lock().unwrap().push(2u8);
+        });
+        wait_for(&gate, 1, 2);
+
+        drop(first);
+        h1.join().unwrap();
+        h2.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+        assert_eq!(gate.stats(), (0, 0));
+    }
+
+    #[test]
+    fn zero_queue_limit_rejects_only_while_busy() {
+        let gate = SolveGate::new(1, 0);
+        let first = gate.acquire().unwrap();
+        assert_eq!(gate.acquire().err(), Some("solve queue limit reached"));
+        drop(first);
+        assert_eq!(gate.stats(), (0, 0));
+        let _again = gate.acquire().unwrap();
+        assert_eq!(gate.stats(), (1, 0));
+    }
 }

@@ -5,8 +5,8 @@ Lightweight **request-based reCAPTCHA solver** with two independent paths:
 - **v2 (existing chain)**: runs the captured BotGuard VM in **V8** (`v8` 152.2.0, the
   same crate family as [cfsolve-v8](https://github.com/AzureAbalone/cfsolve-v8)), replays
   Google's anchor → reload → challenge → userverify chain over a Chrome-impersonating
-  **wreq/BoringSSL** client, transcribes the audio challenge with a persistent
-  `faster-whisper` sidecar, and returns a `g-recaptcha-response` token.
+  **wreq/BoringSSL** client, transcribes the audio challenge with a persistent Python
+  ASR sidecar (Parakeet TDT v2 + Whisper vote), and returns a `g-recaptcha-response` token.
 - **v3 (pure HTTP)**: ports PyPasser's anchor → reload flow — refresh the render version
   from `api.js`/`enterprise.js`, fetch the anchor token, POST a reload protobuf built from
   a redacted per-endpoint capture, and return the `rresp` token. Standard (`api2`) and
@@ -43,7 +43,7 @@ No Chrome, no Selenium, no WebDriver on either path.
 | `window-vm/src/v3_enterprise_reload_template.bin` | Redacted Enterprise v3 reload protobuf template; same dynamic fields |
 | `Dockerfile`, `Dockerfile.profile` | Distroless nonroot per-profile server images (v3 pure-HTTP path) |
 | `.github/workflows/{build,docker,release}.yml` | Cross-OS build artifacts, Docker images, tagged GitHub Release archives |
-| `solve_service.py` | Audio/image shim + persistent Whisper worker + standalone Python fallback |
+| `solve_service.py` | Audio/image shim + persistent ASR worker + standalone Python fallback |
 | `scripts/wreq-integration.mjs` | End-to-end v2 verifier: `/solve` → redeem with `wreq-js` |
 | `scripts/wreq-v3-integration.mjs` | End-to-end v3 verifier: `/solve-v3` → redeem with `wreq-js` |
 | `.github/workflows/build.yml` | Cross-platform release builds (macOS x64/arm64, Windows x64, Linux x64) |
@@ -108,7 +108,8 @@ uv pip install --python .venv/bin/python faster-whisper sherpa-onnx curl_cffi
 export RC_PYTHON="$PWD/.venv/bin/python"
 ```
 
-Models download on first use into the Hugging Face cache (or place
+Parakeet auto-downloads once into `models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/`;
+Whisper models download into the Hugging Face cache (or place
 `models/faster-whisper-<name>/` next to `solve_service.py` to load locally):
 
 | Model | Size | Notes |
@@ -173,8 +174,11 @@ sidecar or `RC_PYTHON` is needed for v3.
 standard run across `mac`/`win`/`linux`. The 2captcha Enterprise demo verifier returns
 `success:true` and `tokenProperties.valid:true`, but its informational `riskAnalysis.score`
 is not deterministic on that demo — repeated real-Chrome `grecaptcha.enterprise.execute()`
-calls in the same page returned scores from `0.1` to `0.9` too. The integration report
-therefore counts Enterprise token acceptance separately from the `score >= 0.8` count.
+calls in the same page returned scores from `0.1` to `0.9` too. Retrying up to 5 times with
+fresh tokens improves the odds of a `> 0.7` score but cannot guarantee it; real production
+sites must decide their own threshold and retry budget from their backend `siteverify`
+response. The score check/retry loop lives in the wreq-js integration verifier because the
+server only mints tokens and does not hold the site's secret key.
 
 ## HTTP server (`--server`)
 
@@ -189,11 +193,12 @@ Flags/env (mirrors `cf-server`):
 |---|---|---|---|
 | listen address | `--listen` | `RC_LISTEN` / `CF_LISTEN` | `127.0.0.1:8080` |
 | max concurrent solves | `--concurrency` | `RC_CONCURRENCY` / `CF_CONCURRENCY` | CPU count |
+| max queued solves | `--queue` | `RC_QUEUE` / `CF_QUEUE` | `100` |
 | default profile | `--profile` | `RC_PROFILE` / `CF_MACHINE` | random `mac`/`win`/`linux` per request |
 
 Endpoints:
 
-- `GET /health` → `{"ok":true,"solver":"recaptcha-v8","versions":["v2","v3"],"profiles":["mac","win","linux"],"concurrency":N}`
+- `GET /health` → `{"ok":true,"solver":"recaptcha-v8","versions":["v2","v3"],"profiles":["mac","win","linux"],"concurrency":N,"queue_limit":100,"active":0,"queued":0}`
 - `GET /profiles` → `{"ok":true,"profiles":["mac","win","linux"]}`
 - `POST /solve` (v2 default) with JSON:
 
@@ -225,11 +230,63 @@ Optional fields: `proxy`, `mode` (`demo` or `link4m`), `alias`, `code`, `solve_i
 }
 ```
 
-Failures return HTTP 500 with `{"ok":false,"token":null,"error":"…"}` (400 for bad
-requests, 429 when the concurrency cap is reached). **Server mode never writes dumps**:
+Concurrency and queueing mirror the latest cfsolve-v8 `CF_QUEUE` update: every `/solve` and
+`/solve-v3` request first takes a concurrency permit. If all `concurrency` workers are busy,
+the request waits in a bounded queue of `queue_limit` requests; when that queue is full the
+server immediately returns HTTP 429 `{"ok":false,"error":"solve queue limit reached"}`.
+The server logs `queue=<limit>` at startup and `/health` reports live `active` / `queued`
+counts. Waiter ordering is FIFO for the waiting set; a released permit wakes the next waiter.
+
+Other failures return HTTP 500 with `{"ok":false,"token":null,"error":"…"}` (400 for bad
+requests). **Server mode never writes dumps**:
 `dump_dir` is unset, so only the JSON response carries the token. Each request gets its own
 V8 isolate, cookie jar, wreq client and profile selection; the Whisper worker is shared and
 loaded once per model.
+
+### Async task API (recommended for v2)
+
+V2 audio solves can take tens of seconds to several minutes (ASR re-rolls and 120 s
+doscaptcha cooldowns), so clients should not keep one HTTP request open across that time.
+Submit a task, get an id immediately, then poll it:
+
+```bash
+# Create a v2 task (same JSON body fields as POST /solve). Returns HTTP 202 immediately.
+curl -sS -X POST http://127.0.0.1:8080/solve/tasks \
+  -H 'content-type: application/json' \
+  -d '{
+    "url": "https://2captcha.com/demo/recaptcha-v2",
+    "sitekey": "6LfD3PIbAAAAAJs_eEHvoOl75_83eXSqpPSRFJ_u",
+    "profile": "win",
+    "model": "parakeet-v2",
+    "rounds": 8
+  }'
+# -> {"ok":true,"id":"<32-hex>","task_id":"<id>","version":"v2","status":"queued", ... ,"poll":"/tasks/<id>"}
+
+# Poll until status is done (or failed). 202 response is returned by all create forms below.
+curl -sS http://127.0.0.1:8080/tasks/<id>
+```
+
+Create aliases:
+
+- `POST /solve/tasks` or `POST /tasks` — v2 task (body same as `/solve`)
+- `POST /solve-v3/tasks` — v3 task (body same as `/solve-v3`)
+- `POST /solve` or `POST /solve-v3` with `"async": true` in the JSON body — same task flow
+
+Task states are `queued` → `running` → `done` or `failed`. A poll response includes
+`ok`, `id`, `task_id`, `version`, `status`, `done`, `created_at_ms`, `started_at_ms`,
+`finished_at_ms`, and `poll`. When finished, `result` is the same JSON object the sync
+endpoint returns; a successful task also exposes the token at top level as `token`
+(single-use, ~120 s lifetime), and a failed task exposes `error`. Polling returns HTTP 200
+for `queued`/`running`/`done`, HTTP 200 with `ok:false`/`status:"failed"` for a failed
+solve, and HTTP 404 `{"ok":false,"error":"task not found"}` for unknown ids. Completed
+tasks are kept in memory (pruned after ~30 minutes when the store grows); restarting the
+server clears task history.
+
+Task creation goes through the same concurrency/queue gate (`--concurrency`, `--queue`):
+a task that gets a worker permit or queue slot is accepted with 202; if all workers are
+busy and the queue is full, creation returns HTTP 429 `solve queue limit reached` without
+creating a task. The request that creates a task returns immediately even when the task is
+still queued or running.
 
 ### v3 server endpoints
 
@@ -255,26 +312,29 @@ from the CLI example above. Success returns HTTP 200 with `ok:true`, `version:"v
 
 ## Verify with wreq-js
 
-`wreq-js@3.3.0` is installed by `npm install`. With the server running:
+`wreq-js@3.3.0` is installed by `bun install` (Bun-only JS toolchain). With the server running:
 
 ```bash
 RC_SOLVER_URL=http://127.0.0.1:8080 \
-  node scripts/wreq-integration.mjs --profiles mac,win,linux --runs 10 \
+  bun scripts/wreq-integration.mjs --profiles mac,win,linux --runs 10 \
   --model parakeet-v2 --rounds 8 --report integration-report.json
 ```
 
-Each iteration POSTs `/solve`, immediately redeems the returned token in a fresh
-`wreq-js` session against the demo form, and checks that no `recaptcha-error-message` is
-returned. Tokens are single-use and expire in roughly 120 seconds, so redemption happens
-right after minting. The script exits non-zero unless every run is accepted; the report
-contains per-run status/elapsed timings but never stores tokens.
+By default (`--target 2captcha`) the script solves the 2captcha reCAPTCHA v2 demo and
+redeems each token in a fresh `wreq-js` session against its JSON verifier
+(`https://2captcha.com/api/v1/captcha-demo/recaptcha/verify`). Pass `--target google` to
+use the Google demo page/form instead (accepted means HTTP 200 with no
+`recaptcha-error-message`). Each run is spaced by `--gap` milliseconds (default 5000) to
+avoid audio rate limits. Tokens are single-use and expire in roughly 120 seconds, so
+redemption happens right after minting. The script exits non-zero unless every run is
+accepted; the report contains per-run status/elapsed timings but never stores tokens.
 
 For v3, the dedicated verifier mints via `/solve-v3` and redeems each token with a fresh
 `wreq-js` session (`chrome_149` + matching OS) against both supported reference variants:
 
 ```bash
 RC_SOLVER_URL=http://127.0.0.1:8080 \
-  node scripts/wreq-v3-integration.mjs \
+  bun scripts/wreq-v3-integration.mjs \
   --variants standard,enterprise --profiles mac,win,linux --runs 10 \
   --report integration-v3-report.json
 ```
@@ -282,8 +342,12 @@ RC_SOLVER_URL=http://127.0.0.1:8080 \
 - `standard` (`api2`): Google's official demo verifier — accepted requires `success:true`,
   expected hostname/action and `score >= 0.8` (override with `--min-score`).
 - `enterprise`: 2captcha's Enterprise demo verifier — accepted requires `success:true`,
-  `tokenProperties.valid:true` and hostname `2captcha.com`; its `riskAnalysis.score` is
-  reported per run and as a separate `highScore` (`>= min-score`) count.
+  `tokenProperties.valid:true` and hostname `2captcha.com`. A run passes only when the
+  final `riskAnalysis.score` is strictly `> --enterprise-threshold` (default `0.7`).
+  If the score is `<= 0.7`, the verifier retries that run up to
+  `--enterprise-retries` times (default `5`, so at most 6 attempts total) with a fresh
+  `/solve-v3` token each time; per-attempt scores and `attempts` are recorded in the
+  report, and `ok` stays false if any run still ends at `<= 0.7`.
 
 The Google demo backend's own `Over free quota` notice is reported separately — it appears
 even when `success` is true. The script exits non-zero unless every token is accepted and

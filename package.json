@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test:integration": "node scripts/wreq-integration.mjs"
+    "test:integration": "bun scripts/wreq-integration.mjs"
   },
   "dependencies": {
     "wreq-js": "3.3.0"
