@@ -75,7 +75,7 @@ jobs:
           cp -r window/answers dist/window/
           cp -r window/assets dist/window/
           cp window/vm_runner.js window/probe_surface.js window/timing.js dist/window/
-          cp solve_service.py package.json package-lock.json dist/
+          cp solve_service.py package.json bun.lock dist/
           cp scripts/*.mjs dist/scripts/
           cp models/yolo_cls_best.pt dist/models/ 2>/dev/null || true
           if [ -f window-vm/target/release/window-vm.exe ]; then cp window-vm/target/release/window-vm.exe dist/; else cp window-vm/target/release/window-vm dist/; fi

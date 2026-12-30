@@ -69,7 +69,7 @@ jobs:
           cp -r window/answers dist/recaptcha-v8/window/
           cp -r window/assets dist/recaptcha-v8/window/
           cp window/vm_runner.js window/probe_surface.js window/timing.js dist/recaptcha-v8/window/
-          cp solve_service.py package.json package-lock.json dist/recaptcha-v8/
+          cp solve_service.py package.json bun.lock dist/recaptcha-v8/
           cp scripts/*.mjs dist/recaptcha-v8/scripts/
           cp models/yolo_cls_best.pt dist/recaptcha-v8/models/ 2>/dev/null || true
           tar -C dist -czf "recaptcha-v8-${{ matrix.asset }}.tar.gz" recaptcha-v8
@@ -84,7 +84,7 @@ jobs:
           Copy-Item -Recurse window/answers dist/recaptcha-v8/window/answers
           Copy-Item -Recurse window/assets dist/recaptcha-v8/window/assets
           Copy-Item window/vm_runner.js, window/probe_surface.js, window/timing.js dist/recaptcha-v8/window/
-          Copy-Item solve_service.py, package.json, package-lock.json dist/recaptcha-v8/
+          Copy-Item solve_service.py, package.json, bun.lock dist/recaptcha-v8/
           Copy-Item scripts/*.mjs dist/recaptcha-v8/scripts/
           Copy-Item models/yolo_cls_best.pt dist/recaptcha-v8/models/ -ErrorAction SilentlyContinue
           Compress-Archive -Path dist/recaptcha-v8 -DestinationPath "recaptcha-v8-${{ matrix.asset }}.zip"
